@@ -1,0 +1,1193 @@
+//contarct_job.py
+
+def run_contract_job(
+    session,
+    contract_type,
+    start_timestamp,
+    end_timestamp
+):
+    print(f"Starting Contract {contract_type} job...")
+
+    query = """
+        SELECT
+            COUNT(*) AS TOTAL_RECORDS,
+            SUM(TRANSACTION_AMOUNT) AS TOTAL_AMOUNT
+        FROM SHARED_INTERMEDIATE_DATA
+        WHERE CONTRACT_TYPE = ?
+          AND REQUEST_START = TO_TIMESTAMP_NTZ(?)
+          AND REQUEST_END = TO_TIMESTAMP_NTZ(?)
+    """
+
+    result = session.sql(
+        query,
+        params=[
+            contract_type,
+            start_timestamp,
+            end_timestamp
+        ]
+    ).collect()
+
+    total_records = result[0]["TOTAL_RECORDS"]
+    total_amount = result[0]["TOTAL_AMOUNT"]
+
+    print(f"Contract {contract_type} completed.")
+    print(f"Total records: {total_records}")
+    print(f"Total amount: {total_amount}")
+
+    return {
+        "contract_type": contract_type,
+        "total_records": total_records,
+        "total_amount": total_amount
+    }
+=================================================================================================
+//test_contarct_job.py
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.contract_job import run_contract_job
+
+
+def main():
+
+    start_timestamp = "2022-11-22 00:00:00"
+    end_timestamp = "2022-11-23 00:00:00"
+
+    contract_types = ["A", "B", "C", "D"]
+
+    session = None
+
+    try:
+        # Create one authenticated Snowflake session
+        session = Session.builder.configs(
+            CONNECTION_PARAMETERS
+        ).create()
+
+        print("Snowflake session created successfully.")
+
+        # Run four contract queries concurrently
+        with ThreadPoolExecutor(max_workers=4) as executor:
+
+            futures = [
+                executor.submit(
+                    run_contract_job,
+                    session,
+                    contract,
+                    start_timestamp,
+                    end_timestamp
+                )
+                for contract in contract_types
+            ]
+
+            for future in as_completed(futures):
+                result = future.result()
+                print("\nJob result:", result)
+
+        print("\nAll contract jobs completed!")
+
+    finally:
+        if session:
+            session.close()
+
+        print("Snowflake session closed.")
+
+
+if __name__ == "__main__":
+    main()
+====================================================================================================================
+
+//mutex.py
+
+def acquire_mutex(session):
+    """
+    Start a transaction and acquire the mutex
+    by updating the shared mutex table.
+    """
+
+    try:
+        print("Starting mutex transaction...")
+
+        session.sql("BEGIN TRANSACTION").collect()
+
+        result = session.sql("""
+            UPDATE MUTEX_LOCK_TABLE
+            SET LOCK_VALUE = LOCK_VALUE + 1
+            WHERE LOCK_ID = 1
+        """).collect()
+
+        print("Mutex lock acquired successfully!")
+
+        return result
+
+    except Exception as error:
+        print("Failed to acquire mutex:", error)
+
+        # Release any transaction left open after failure
+        try:
+            session.sql("ROLLBACK").collect()
+        except Exception:
+            pass
+
+        raise
+
+
+def release_mutex(session, commit=True):
+    """
+    Release the mutex by ending the transaction.
+    """
+
+    if commit:
+        session.sql("COMMIT").collect()
+        print("Mutex lock released using COMMIT.")
+
+    else:
+        session.sql("ROLLBACK").collect()
+        print("Mutex lock released using ROLLBACK.")
+==================================================================================================================
+//test_mutex.py
+
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.mutex import acquire_mutex, release_mutex
+
+
+def main():
+    session = None
+    lock_acquired = False
+
+    try:
+        # Create Snowpark session
+        session = Session.builder.configs(
+            CONNECTION_PARAMETERS
+        ).create()
+
+        print("Snowpark session created successfully!")
+
+        # Acquire mutex
+        acquire_mutex(session)
+        lock_acquired = True
+
+        # Perform a simple test query while holding the lock
+        session.sql("""
+            SELECT *
+            FROM MUTEX_LOCK_TABLE
+        """).show()
+
+        # Release mutex
+        release_mutex(session, commit=True)
+        lock_acquired = False
+
+    except Exception as error:
+        print("Test failed:", error)
+
+    finally:
+        if session:
+            if lock_acquired:
+                release_mutex(session, commit=False)
+
+            session.close()
+            print("Snowpark session closed.")
+
+
+if __name__ == "__main__":
+    main()
+======================================================================================================================
+//retry.py
+
+from tenacity import (
+    retry,
+    stop_after_attempt,
+    wait_exponential,
+    retry_if_exception
+)
+
+from concurrency.mutex import acquire_mutex
+
+
+def is_lock_error(error):
+    message = str(error).lower()
+
+    return (
+        "locked table" in message
+        or "waiting for this lock" in message
+        or "lock timeout" in message
+    )
+
+
+@retry(
+    retry=retry_if_exception(is_lock_error),
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(
+        multiplier=1,
+        min=1,
+        max=8
+    ),
+    reraise=True
+)
+def acquire_mutex_with_retry(session):
+
+    print("Attempting to acquire mutex...")
+
+    return acquire_mutex(session)
+===================================================================================================================================
+
+//test_retry.py
+
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.retry import acquire_mutex_with_retry
+from concurrency.mutex import release_mutex
+
+
+def main():
+    session = None
+    lock_acquired = False
+
+    try:
+        session = Session.builder.configs(
+            CONNECTION_PARAMETERS
+        ).create()
+
+        # Set timeout for this Python session
+        session.sql(
+            "ALTER SESSION SET LOCK_TIMEOUT = 5"
+        ).collect()
+
+        print("Snowpark session created successfully!")
+
+        # Acquire mutex with retry
+        acquire_mutex_with_retry(session)
+        lock_acquired = True
+
+        print("Mutex acquired successfully!")
+
+        session.sql("""
+            SELECT * FROM MUTEX_LOCK_TABLE
+        """).show()
+
+        release_mutex(session, commit=True)
+        lock_acquired = False
+
+    except Exception as error:
+        print("Retry test failed:", error)
+
+    finally:
+        if session:
+            if lock_acquired:
+                release_mutex(session, commit=False)
+
+            session.close()
+            print("Snowpark session closed.")
+
+
+if __name__ == "__main__":
+    main()
+============================================================================================================================
+
+//run_pipeline.py
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.shared_data import prepare_shared_data
+from concurrency.contract_job import run_contract_job
+
+
+def run_pipeline_job(
+    session,
+    tracker_id,
+    contract_type,
+    start_timestamp,
+    end_timestamp
+):
+    print(f"\nContract {contract_type}: Starting...")
+
+    # Step 1: Prepare shared data or reuse existing data
+    total_shared_records = prepare_shared_data(
+        session,
+        tracker_id,
+        start_timestamp,
+        end_timestamp
+    )
+
+    print(
+        f"Contract {contract_type}: "
+        f"Shared records available: {total_shared_records}"
+    )
+
+    # Step 2: Process contract-specific data
+    result = run_contract_job(
+        session,
+        contract_type,
+        start_timestamp,
+        end_timestamp
+    )
+
+    return result
+
+
+def main():
+
+    start_timestamp = "2022-11-22 00:00:00"
+    end_timestamp = "2022-11-23 00:00:00"
+
+    contract_types = ["A", "B", "C", "D"]
+
+    sessions = []
+
+    try:
+        # Create four independent Snowflake sessions.
+        # Authenticate sequentially to avoid simultaneous browser logins.
+        for index in range(4):
+            print(f"Creating Snowflake session {index + 1}...")
+
+            session = Session.builder.configs(
+                CONNECTION_PARAMETERS
+            ).create()
+
+            session.sql(
+                "ALTER SESSION SET LOCK_TIMEOUT = 5"
+            ).collect()
+
+            sessions.append(session)
+
+        print("\nAll four Snowflake sessions created.")
+
+        # Find the existing tracker record
+        tracker = sessions[0].sql(
+            """
+            SELECT TRACKER_ID
+            FROM TIMESTAMP_TRACKER
+            WHERE START_TIMESTAMP = TO_TIMESTAMP_NTZ(?)
+              AND END_TIMESTAMP = TO_TIMESTAMP_NTZ(?)
+            ORDER BY CREATED_AT DESC
+            LIMIT 1
+            """,
+            params=[start_timestamp, end_timestamp]
+        ).collect()
+
+        if not tracker:
+            raise Exception("Timestamp tracker record not found!")
+
+        tracker_id = tracker[0]["TRACKER_ID"]
+
+        print("Tracker ID:", tracker_id)
+        print("\nStarting four contract jobs concurrently...")
+
+        results = []
+
+        # Each job gets its own Snowflake session.
+        with ThreadPoolExecutor(max_workers=4) as executor:
+
+            futures = [
+                executor.submit(
+                    run_pipeline_job,
+                    sessions[index],
+                    tracker_id,
+                    contract_types[index],
+                    start_timestamp,
+                    end_timestamp
+                )
+                for index in range(4)
+            ]
+
+            for future in as_completed(futures):
+                result = future.result()
+                results.append(result)
+
+        print("\n========== FINAL PIPELINE RESULTS ==========")
+
+        total_records = 0
+
+        for result in sorted(
+            results,
+            key=lambda item: item["contract_type"]
+        ):
+            print(
+                f"Contract {result['contract_type']}: "
+                f"{result['total_records']} records"
+            )
+
+            total_records += result["total_records"]
+
+        print("---------------------------------------------")
+        print("Total contract records:", total_records)
+        print("All four contract jobs completed!")
+
+        # Final tracker status
+        sessions[0].sql(
+            """
+            SELECT TRACKER_ID, PROCESSING_STATUS
+            FROM TIMESTAMP_TRACKER
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).show()
+
+    finally:
+        for session in sessions:
+            session.close()
+
+        print("All Snowflake sessions closed.")
+
+
+if __name__ == "__main__":
+    main()
+====================================================================================================================================================
+//share_data.py
+
+from concurrency.retry import acquire_mutex_with_retry
+
+
+def prepare_shared_data(
+    session,
+    tracker_id,
+    start_timestamp,
+    end_timestamp
+):
+    lock_acquired = False
+
+    try:
+        print("Waiting to acquire mutex...")
+
+        # Acquire mutex and start transaction
+        acquire_mutex_with_retry(session)
+        lock_acquired = True
+
+        print("Mutex acquired successfully!")
+
+        # Recheck tracker status AFTER acquiring mutex.
+        # Another job may have prepared this range already.
+        tracker = session.sql(
+            """
+            SELECT PROCESSING_STATUS
+            FROM TIMESTAMP_TRACKER
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).collect()
+
+        if not tracker:
+            raise Exception("Tracker record not found!")
+
+        status = tracker[0]["PROCESSING_STATUS"]
+
+        if status == "READY":
+            print("Shared data is already READY. Reusing it.")
+
+            result = session.sql(
+                """
+                SELECT COUNT(*) AS TOTAL_RECORDS
+                FROM SHARED_INTERMEDIATE_DATA
+                WHERE REQUEST_START = TO_TIMESTAMP_NTZ(?)
+                  AND REQUEST_END = TO_TIMESTAMP_NTZ(?)
+                """,
+                params=[start_timestamp, end_timestamp]
+            ).collect()
+
+            total_records = result[0]["TOTAL_RECORDS"]
+
+            session.sql("COMMIT").collect()
+            lock_acquired = False
+
+            return total_records
+
+        # Mark tracker as PROCESSING
+        session.sql(
+            """
+            UPDATE TIMESTAMP_TRACKER
+            SET PROCESSING_STATUS = 'PROCESSING'
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).collect()
+
+        # Remove previous data for this exact range
+        session.sql(
+            """
+            DELETE FROM SHARED_INTERMEDIATE_DATA
+            WHERE REQUEST_START = TO_TIMESTAMP_NTZ(?)
+              AND REQUEST_END = TO_TIMESTAMP_NTZ(?)
+            """,
+            params=[start_timestamp, end_timestamp]
+        ).collect()
+
+        # Prepare shared data
+        session.sql(
+            """
+            INSERT INTO SHARED_INTERMEDIATE_DATA (
+                REQUEST_START,
+                REQUEST_END,
+                EVENT_ID,
+                CONTRACT_TYPE,
+                EVENT_TIMESTAMP,
+                TRANSACTION_AMOUNT,
+                EVENT_STATUS
+            )
+            SELECT
+                TO_TIMESTAMP_NTZ(?),
+                TO_TIMESTAMP_NTZ(?),
+                EVENT_ID,
+                CONTRACT_TYPE,
+                EVENT_TIMESTAMP,
+                TRANSACTION_AMOUNT,
+                EVENT_STATUS
+            FROM SOURCE_TABLE_A
+            WHERE EVENT_TIMESTAMP >= TO_TIMESTAMP_NTZ(?)
+              AND EVENT_TIMESTAMP < TO_TIMESTAMP_NTZ(?)
+            """,
+            params=[
+                start_timestamp,
+                end_timestamp,
+                start_timestamp,
+                end_timestamp
+            ]
+        ).collect()
+
+        # Mark tracker as READY
+        session.sql(
+            """
+            UPDATE TIMESTAMP_TRACKER
+            SET PROCESSING_STATUS = 'READY'
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).collect()
+
+        # Commit preparation and release mutex
+        session.sql("COMMIT").collect()
+        lock_acquired = False
+
+        result = session.sql(
+            """
+            SELECT COUNT(*) AS TOTAL_RECORDS
+            FROM SHARED_INTERMEDIATE_DATA
+            WHERE REQUEST_START = TO_TIMESTAMP_NTZ(?)
+              AND REQUEST_END = TO_TIMESTAMP_NTZ(?)
+            """,
+            params=[start_timestamp, end_timestamp]
+        ).collect()
+
+        total_records = result[0]["TOTAL_RECORDS"]
+
+        print("Shared data preparation completed!")
+        print("Total records:", total_records)
+        print("Tracker status: READY")
+
+        return total_records
+
+    except Exception as error:
+
+        if lock_acquired:
+            try:
+                session.sql("ROLLBACK").collect()
+                lock_acquired = False
+            except Exception:
+                pass
+
+            # Record failure outside the rolled-back transaction
+            try:
+                session.sql(
+                    """
+                    UPDATE TIMESTAMP_TRACKER
+                    SET PROCESSING_STATUS = 'FAILED'
+                    WHERE TRACKER_ID = ?
+                    """,
+                    params=[tracker_id]
+                ).collect()
+            except Exception as status_error:
+                print("Could not update tracker status:", status_error)
+
+        print("Shared data preparation failed:", error)
+        raise
+==============================================================================================
+//test_shared_data.py
+
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.timestamp_tracker import find_timestamp_range
+from concurrency.shared_data import prepare_shared_data
+
+
+def main():
+
+    session = Session.builder.configs(
+        CONNECTION_PARAMETERS
+    ).create()
+
+    try:
+        start_timestamp = "2022-11-22 00:00:00"
+        end_timestamp = "2022-11-23 00:00:00"
+
+        # Find the tracker record
+        tracker = find_timestamp_range(
+            session,
+            start_timestamp,
+            end_timestamp
+        )
+
+        if not tracker:
+            raise Exception("Tracker record not found!")
+
+        tracker_id = tracker["TRACKER_ID"]
+        status = tracker["PROCESSING_STATUS"]
+
+        print("Tracker ID:", tracker_id)
+        print("Current status:", status)
+
+        if status == "READY":
+            print("Shared data is already prepared.")
+        else:
+            prepare_shared_data(
+                session,
+                tracker_id,
+                start_timestamp,
+                end_timestamp
+            )
+
+        print("\nShared intermediate data:")
+        session.sql("""
+            SELECT
+                CONTRACT_TYPE,
+                COUNT(*) AS TOTAL_RECORDS
+            FROM SHARED_INTERMEDIATE_DATA
+            GROUP BY CONTRACT_TYPE
+            ORDER BY CONTRACT_TYPE
+        """).show()
+
+        print("\nTracker status:")
+        session.sql("""
+            SELECT *
+            FROM TIMESTAMP_TRACKER
+        """).show()
+
+    finally:
+        session.close()
+        print("Snowpark session closed.")
+
+
+if __name__ == "__main__":
+    main()
+========================================================================================================
+//test_concurrency_ preparation.py
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.shared_data import prepare_shared_data
+
+
+def run_job(session, tracker_id, start_timestamp, end_timestamp, job_name):
+
+    print(f"{job_name}: Requesting shared data preparation...")
+
+    total_records = prepare_shared_data(
+        session,
+        tracker_id,
+        start_timestamp,
+        end_timestamp
+    )
+
+    print(f"{job_name}: Completed with {total_records} records.")
+
+    return total_records
+
+
+def main():
+
+    start_timestamp = "2022-11-22 00:00:00"
+    end_timestamp = "2022-11-23 00:00:00"
+
+    sessions = []
+
+    try:
+        # Create two independent Snowflake sessions.
+        # Complete browser authorization for each session if prompted.
+        for number in range(2):
+            print(f"Creating Snowflake session {number + 1}...")
+
+            session = Session.builder.configs(
+                CONNECTION_PARAMETERS
+            ).create()
+
+            session.sql(
+                "ALTER SESSION SET LOCK_TIMEOUT = 5"
+            ).collect()
+
+            sessions.append(session)
+
+        print("Both Snowflake sessions created.")
+
+        # Get the existing tracker ID
+        tracker = sessions[0].sql(
+            """
+            SELECT TRACKER_ID
+            FROM TIMESTAMP_TRACKER
+            WHERE START_TIMESTAMP = TO_TIMESTAMP_NTZ(?)
+              AND END_TIMESTAMP = TO_TIMESTAMP_NTZ(?)
+            ORDER BY CREATED_AT DESC
+            LIMIT 1
+            """,
+            params=[start_timestamp, end_timestamp]
+        ).collect()
+
+        if not tracker:
+            raise Exception("Tracker record not found!")
+
+        tracker_id = tracker[0]["TRACKER_ID"]
+
+        # Reset the test range to simulate first-time preparation.
+        # This removes only the data for this requested range.
+        sessions[0].sql(
+            """
+            DELETE FROM SHARED_INTERMEDIATE_DATA
+            WHERE REQUEST_START = TO_TIMESTAMP_NTZ(?)
+              AND REQUEST_END = TO_TIMESTAMP_NTZ(?)
+            """,
+            params=[start_timestamp, end_timestamp]
+        ).collect()
+
+        sessions[0].sql(
+            """
+            UPDATE TIMESTAMP_TRACKER
+            SET PROCESSING_STATUS = 'PENDING'
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).collect()
+
+        print("Tracker reset to PENDING.")
+        print("\nStarting two concurrent jobs...\n")
+
+        # Submit both jobs at the same time.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+
+            futures = [
+                executor.submit(
+                    run_job,
+                    sessions[index],
+                    tracker_id,
+                    start_timestamp,
+                    end_timestamp,
+                    f"Job {index + 1}"
+                )
+                for index in range(2)
+            ]
+
+            for future in as_completed(futures):
+                print("Job result:", future.result())
+
+        print("\nFinal shared data count:")
+
+        sessions[0].sql(
+            """
+            SELECT COUNT(*) AS TOTAL_RECORDS
+            FROM SHARED_INTERMEDIATE_DATA
+            WHERE REQUEST_START = TO_TIMESTAMP_NTZ(?)
+              AND REQUEST_END = TO_TIMESTAMP_NTZ(?)
+            """,
+            params=[start_timestamp, end_timestamp]
+        ).show()
+
+        print("\nFinal tracker status:")
+
+        sessions[0].sql(
+            """
+            SELECT TRACKER_ID, PROCESSING_STATUS
+            FROM TIMESTAMP_TRACKER
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).show()
+
+    finally:
+        for session in sessions:
+            session.close()
+
+        print("All Snowflake sessions closed.")
+
+
+if __name__ == "__main__":
+    main()
+===================================================================================================
+//test_failure_handling.py
+
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.timestamp_tracker import (
+    create_tracker_record,
+    find_timestamp_range
+)
+from concurrency.shared_data import prepare_shared_data
+
+
+def main():
+
+    session = Session.builder.configs(
+        CONNECTION_PARAMETERS
+    ).create()
+
+    start_timestamp = "2030-01-01 00:00:00"
+    end_timestamp = "2030-01-02 00:00:00"
+
+    try:
+        # Create a separate test tracker record
+        create_tracker_record(
+            session,
+            start_timestamp,
+            end_timestamp,
+            "SHARED_INTERMEDIATE_DATA"
+        )
+
+        tracker = find_timestamp_range(
+            session,
+            start_timestamp,
+            end_timestamp
+        )
+
+        tracker_id = tracker["TRACKER_ID"]
+
+        print("Failure test tracker:", tracker_id)
+        print("Initial status:", tracker["PROCESSING_STATUS"])
+
+        try:
+            # Intentionally pass an invalid timestamp
+            # to simulate a processing failure.
+            prepare_shared_data(
+                session,
+                tracker_id,
+                "INVALID_TIMESTAMP",
+                end_timestamp
+            )
+
+        except Exception as error:
+            print("\nExpected test failure occurred.")
+            print("Error:", error)
+
+        # Check the final tracker status
+        final_status = session.sql(
+            """
+            SELECT PROCESSING_STATUS
+            FROM TIMESTAMP_TRACKER
+            WHERE TRACKER_ID = ?
+            """,
+            params=[tracker_id]
+        ).collect()
+
+        print("\nFinal failure test status:")
+        print(final_status[0]["PROCESSING_STATUS"])
+
+        # Verify original shared data is untouched
+        print("\nOriginal shared data count:")
+
+        session.sql("""
+            SELECT COUNT(*) AS TOTAL_RECORDS
+            FROM SHARED_INTERMEDIATE_DATA
+            WHERE REQUEST_START =
+                TO_TIMESTAMP_NTZ('2022-11-22 00:00:00')
+              AND REQUEST_END =
+                TO_TIMESTAMP_NTZ('2022-11-23 00:00:00')
+        """).show()
+
+    finally:
+        session.close()
+        print("Snowflake session closed.")
+
+
+if __name__ == "__main__":
+    main()
+=========================================================================================================
+//test_shared_data_mutex.py
+
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.timestamp_tracker import find_timestamp_range
+from concurrency.shared_data import prepare_shared_data
+
+
+def main():
+
+    session = Session.builder.configs(
+        CONNECTION_PARAMETERS
+    ).create()
+
+    try:
+        start_timestamp = "2022-11-22 00:00:00"
+        end_timestamp = "2022-11-23 00:00:00"
+
+        tracker = find_timestamp_range(
+            session,
+            start_timestamp,
+            end_timestamp
+        )
+
+        if not tracker:
+            raise Exception("Tracker record not found!")
+
+        tracker_id = tracker["TRACKER_ID"]
+
+        print("Tracker ID:", tracker_id)
+        print("Starting mutex-controlled preparation...")
+
+        total_records = prepare_shared_data(
+            session,
+            tracker_id,
+            start_timestamp,
+            end_timestamp
+        )
+
+        print("Final record count:", total_records)
+
+        print("\nFinal tracker status:")
+        session.sql("""
+            SELECT TRACKER_ID, PROCESSING_STATUS
+            FROM TIMESTAMP_TRACKER
+        """).show()
+
+    finally:
+        session.close()
+        print("Snowflake session closed.")
+
+
+if __name__ == "__main__":
+    main()
+=================================================================================================
+//test_timestamp_tracker.py
+
+from snowflake.snowpark import Session
+
+from config.connection import CONNECTION_PARAMETERS
+from concurrency.timestamp_tracker import (
+    find_timestamp_range,
+    create_tracker_record
+)
+
+
+def main():
+    session = Session.builder.configs(
+        CONNECTION_PARAMETERS
+    ).create()
+
+    try:
+        start_timestamp = "2022-11-22 00:00:00"
+        end_timestamp = "2022-11-23 00:00:00"
+
+        existing = find_timestamp_range(
+            session,
+            start_timestamp,
+            end_timestamp
+        )
+
+        if existing:
+            print("Timestamp range already exists:")
+            print(existing)
+        else:
+            print("Timestamp range not found.")
+
+            create_tracker_record(
+                session,
+                start_timestamp,
+                end_timestamp,
+                "SHARED_INTERMEDIATE_DATA"
+            )
+
+        print("\nCurrent tracker records:")
+        session.sql(
+            "SELECT * FROM TIMESTAMP_TRACKER"
+        ).show()
+
+    finally:
+        session.close()
+        print("Snowpark session closed.")
+
+
+if __name__ == "__main__":
+    main()
+=============================================================================================
+//timetracker.py
+
+def find_timestamp_range(session, start_timestamp, end_timestamp):
+
+    query = """
+        SELECT
+            TRACKER_ID,
+            START_TIMESTAMP,
+            END_TIMESTAMP,
+            INTERMEDIATE_TABLE_NAME,
+            PROCESSING_STATUS
+        FROM TIMESTAMP_TRACKER
+        WHERE START_TIMESTAMP = TO_TIMESTAMP_NTZ(?)
+          AND END_TIMESTAMP = TO_TIMESTAMP_NTZ(?)
+        ORDER BY CREATED_AT DESC
+        LIMIT 1
+    """
+
+    result = session.sql(
+        query,
+        params=[start_timestamp, end_timestamp]
+    ).collect()
+
+    return result[0] if result else None
+
+
+def create_tracker_record(
+    session,
+    start_timestamp,
+    end_timestamp,
+    intermediate_table_name
+):
+
+    query = """
+        INSERT INTO TIMESTAMP_TRACKER (
+            TRACKER_ID,
+            START_TIMESTAMP,
+            END_TIMESTAMP,
+            INTERMEDIATE_TABLE_NAME,
+            PROCESSING_STATUS,
+            CREATED_AT
+        )
+        SELECT
+            UUID_STRING(),
+            TO_TIMESTAMP_NTZ(?),
+            TO_TIMESTAMP_NTZ(?),
+            ?,
+            'PENDING',
+            CURRENT_TIMESTAMP()
+    """
+
+    session.sql(
+        query,
+        params=[
+            start_timestamp,
+            end_timestamp,
+            intermediate_table_name
+        ]
+    ).collect()
+
+    print("Tracker record created successfully!")
+============================================================================================================
+//read_source_table.py
+
+from snowflake.snowpark import Session
+from config.connection import CONNECTION_PARAMETERS
+
+def main():
+    session = None
+
+    try:
+        # Create Snowpark session
+        session = Session.builder.configs(
+            CONNECTION_PARAMETERS
+        ).create()
+
+        print("Snowpark session created successfully!")
+
+        # Read source table
+        source_df = session.table("SOURCE_TABLE_A")
+
+        # Display total record count
+        total_records = source_df.count()
+
+        print("Total records:", total_records)
+
+        # Display first 10 records
+        print("\nFirst 10 records:")
+        source_df.show(10)
+
+        # Display contract types
+        print("\nContract type distribution:")
+        session.sql("""
+            SELECT CONTRACT_TYPE, COUNT(*) AS TOTAL_RECORDS
+            FROM SOURCE_TABLE_A
+            GROUP BY CONTRACT_TYPE
+            ORDER BY CONTRACT_TYPE
+        """).show()
+
+    except Exception as e:
+        print("Error:", e)
+
+    finally:
+        if session:
+            session.close()
+            print("Snowpark session closed.")
+
+if __name__ == "__main__":
+    main()
+====================================================================================================
+
+//test_connection.py
+from snowflake.snowpark import Session
+from config.connection import CONNECTION_PARAMETERS
+
+session = None
+
+try:
+    session = Session.builder.configs(
+        CONNECTION_PARAMETERS
+    ).create()
+
+    print("Snowflake connection successful!")
+
+    result = session.sql("""
+        SELECT
+            CURRENT_DATABASE(),
+            CURRENT_SCHEMA(),
+            CURRENT_WAREHOUSE(),
+            CURRENT_USER()
+    """).collect()
+
+    print(result)
+
+except Exception as error:
+    print("Connection failed:", error)
+
+finally:
+    if session:
+        session.close()
+===================================================================================================
+//test_snowpark.py
+
+from snowflake.snowpark import Session
+from config.connection import CONNECTION_PARAMETERS
+
+def main():
+    session = None
+
+    try:
+        # Create Snowpark session
+        session = Session.builder.configs(
+            CONNECTION_PARAMETERS
+        ).create()
+
+        print("Snowpark session created successfully!")
+
+        # Execute SQL through Snowpark
+        result = session.sql("""
+            SELECT
+                CURRENT_USER() AS USER_NAME,
+                CURRENT_ROLE() AS ROLE_NAME,
+                CURRENT_WAREHOUSE() AS WAREHOUSE_NAME,
+                CURRENT_DATABASE() AS DATABASE_NAME,
+                CURRENT_SCHEMA() AS SCHEMA_NAME
+        """)
+
+        result.show()
+
+    except Exception as e:
+        print("Error:", e)
+
+    finally:
+        if session:
+            session.close()
+            print("Snowpark session closed.")
+
+if __name__ == "__main__":
+    main()
